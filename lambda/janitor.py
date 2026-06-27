@@ -1,60 +1,65 @@
 ﻿import os
-import json
-import uuid
-import datetime
 import boto3
+import uuid
+from datetime import datetime
 
 def lambda_handler(event, context):
-    s3 = boto3.client('s3')
-    sns = boto3.client('sns')
-    dynamodb = boto3.resource('dynamodb')
+    # Automatically drops endpoint_url in production so it routes to real AWS
+    endpoint_url = os.environ.get("AWS_ENDPOINT_URL") or None
     
-    sns_topic_arn = os.environ.get('SNS_TOPIC_ARN')
-    table_name = os.environ.get('LEDGER_TABLE')
-    bucket_name = "dev-unoptimized-raw-data-bucket"
+    s3 = boto3.client('s3', endpoint_url=endpoint_url)
+    dynamodb = boto3.resource('dynamodb', endpoint_url=endpoint_url)
     
-    try:
-        versioning = s3.get_bucket_versioning(Bucket=bucket_name)
-        status = versioning.get('Status', 'Disabled')
-        
-        if status != 'Enabled':
-            s3.put_bucket_versioning(
-                Bucket=bucket_name,
-                VersioningConfiguration={'Status': 'Enabled'}
-            )
-            
-            # V2 UPDATE: Enhanced alerting message
-            report_message = f" [V2-CANARY] AUTO-REMEDIATION EXECUTED!\n" \
-                             f"Resource: {bucket_name}\n" \
-                             f"Status: Restored to compliant state automatically."
-            
-            if table_name:
-                table = dynamodb.Table(table_name)
-                table.put_item(
-                    Item={
-                        'RemediationId': str(uuid.uuid4()),
-                        'Timestamp': str(datetime.datetime.utcnow()),
-                        'ResourceTarget': bucket_name,
-                        'ResourceType': 'S3Bucket',
-                        'Violation': f"Versioning was: {status}",
-                        'Status': 'RemediatedSuccessfully',
-                        'EngineVersion': 'V2-Canary' # New field tracking our canary release!
-                    }
-                )
-        else:
-            report_message = f" [V2-CANARY] Compliance Report: {bucket_name} is compliant."
-                             
-    except Exception as e:
-        report_message = f" CRITICAL: V2 Engine failed!\nError: {str(e)}"
-
-    if sns_topic_arn:
-        sns.publish(
-            TopicArn=sns_topic_arn,
-            Subject="CloudOps Governance Ledger Alert",
-            Message=report_message
+    ledger_table = os.environ.get("LEDGER_TABLE", "enterprise-compliance-remediation-history-live-v1")
+    table = dynamodb.Table(ledger_table)
+    
+    print("Received event: ", event)
+    
+    # Handle console test events smoothly to verify connection instantly
+    if "Records" not in event:
+        table.put_item(
+            Item={
+                'RemediationId': str(uuid.uuid4()),
+                'Timestamp': str(datetime.utcnow()),
+                'ResourceTarget': 'manual-console-test',
+                'ResourceType': 'DiagnosticTest',
+                'Violation': 'None (Manual Test Trigger)',
+                'Status': 'Success: Table Connection Confirmed',
+                'EngineVersion': 'V3-Final-Prod'
+            }
         )
+        return {"statusCode": 200, "body": "Manual diagnostic test successful!"}
+
+    # Core Event Remediator Processing
+    for record in event.get('Records', []):
+        bucket_name = record['s3']['bucket']['name']
+        object_key = record['s3']['object']['key']
         
-    return {
-        'statusCode': 200,
-        'body': json.dumps('V2 Evaluation complete.')
-    }
+        # Pull ACL layout properties
+        try:
+            acl = s3.get_object_acl(Bucket=bucket_name, Key=object_key)
+            for grant in acl.get('Grants', []):
+                grantee = grant.get('Grantee', {})
+                if grantee.get('URI') == 'http://acs.amazonaws.com/groups/global/AllUsers':
+                    print(f"CRITICAL: Public access leak detected on {object_key}! Stripping ACL permissions...")
+                    
+                    # Lock down target back to private configurations
+                    s3.put_object_acl(Bucket=bucket_name, Key=object_key, ACL='private')
+                    
+                    # Record tracking item row to Audit Ledger
+                    table.put_item(
+                        Item={
+                            'RemediationId': str(uuid.uuid4()),
+                            'Timestamp': str(datetime.utcnow()),
+                            'ResourceTarget': f"{bucket_name}/{object_key}",
+                            'ResourceType': 'S3Object',
+                            'Violation': 'Public Read ACL detected! Data exposure risk.',
+                            'Status': 'Remediated: Overwritten to Private',
+                            'EngineVersion': 'V3-Final-Prod'
+                        }
+                    )
+        except Exception as e:
+            print(f"Execution Failure tracking item: {str(e)}")
+            raise e
+            
+    return {"statusCode": 200, "body": "Processing complete"}

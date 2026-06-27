@@ -1,40 +1,37 @@
-﻿# ==========================================
-# 1. ENCRYPTION LAYER (AWS KMS)
-# ==========================================
-resource "aws_kms_key" "pipeline_key" {
-  description             = "Encryption key for CloudOps governance pipeline data"
-  deletion_window_in_days = 7
-  enable_key_rotation     = true # Enterprise best practice
+terraform {
+  required_version = ">= 1.0.0"
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 5.0"
+    }
+  }
 }
 
-# ==========================================
-# 2. RESILIENCY LAYER (SQS DEAD LETTER QUEUE)
-# ==========================================
+# Real AWS Provider Configuration - No local endpoints allowed
+provider "aws" {
+  region = var.aws_region
+}
+
 resource "aws_sqs_queue" "janitor_dlq" {
-  name                      = "cloudops-janitor-dlq"
-  message_retention_seconds = 1209600 # Keep failed events for 14 days
-  kms_master_key_id         = aws_kms_key.pipeline_key.id
+  name                      = "cloudops-janitor-dlq-${var.environment}"
+  message_retention_seconds = 1209600
 }
 
-# ==========================================
-# 3. CORE SERVICES WITH ENCRYPTION AT REST
-# ==========================================
 resource "aws_sns_topic" "ops_alerts" {
-  name              = "cloudops-system-alerts"
-  kms_master_key_id = "alias/aws/sns" # Encrypt notifications
+  name = "cloudops-system-alerts-${var.environment}"
 }
 
 resource "aws_s3_bucket" "target_storage" {
-  bucket        = "dev-unoptimized-raw-data-bucket"
-  force_destroy = false # Prevent accidental deletion in production
+  bucket        = "${var.raw_data_bucket_name}-${var.environment}"
+  force_destroy = true
 }
 
 resource "aws_s3_bucket_server_side_encryption_configuration" "s3_encryption" {
   bucket = aws_s3_bucket.target_storage.id
   rule {
     apply_server_side_encryption_by_default {
-      kms_master_key_id = aws_kms_key.pipeline_key.arn
-      sse_algorithm     = "aws:kms"
+      sse_algorithm = "AES256"
     }
   }
 }
@@ -47,7 +44,7 @@ resource "aws_s3_bucket_versioning" "target_storage_versioning" {
 }
 
 resource "aws_dynamodb_table" "compliance_ledger" {
-  name         = "cloudops-remediation-history"
+  name         = var.ledger_table_name
   billing_mode = "PAY_PER_REQUEST"
   hash_key     = "RemediationId"
   
@@ -55,16 +52,8 @@ resource "aws_dynamodb_table" "compliance_ledger" {
     name = "RemediationId"
     type = "S"
   }
-
-  server_side_encryption {
-    enabled     = true
-    kms_key_arn = aws_kms_key.pipeline_key.arn # Strict encryption mapping
-  }
 }
 
-# ==========================================
-# 4. COMPUTE LAYER & LEAST-PRIVILEGE SECURITY
-# ==========================================
 data "archive_file" "lambda_zip" {
   type        = "zip"
   source_file = "${path.module}/lambda/janitor.py"
@@ -72,7 +61,7 @@ data "archive_file" "lambda_zip" {
 }
 
 resource "aws_iam_role" "lambda_role" {
-  name = "cloudops-janitor-lambda-role"
+  name = "cloudops-janitor-lambda-role-${var.environment}"
 
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
@@ -84,9 +73,8 @@ resource "aws_iam_role" "lambda_role" {
   })
 }
 
-# Zero Wildcards Policy: Grant explicitly defined resource privileges only
 resource "aws_iam_role_policy" "lambda_strict_policy" {
-  name = "cloudops-janitor-strict-permissions"
+  name = "cloudops-janitor-strict-permissions-${var.environment}"
   role = aws_iam_role.lambda_role.id
 
   policy = jsonencode({
@@ -94,8 +82,16 @@ resource "aws_iam_role_policy" "lambda_strict_policy" {
     Statement = [
       {
         Effect   = "Allow"
-        Action   = ["s3:GetBucketVersioning", "s3:PutBucketVersioning"]
-        Resource = aws_s3_bucket.target_storage.arn
+        Action   = [
+          "s3:GetBucketVersioning", 
+          "s3:PutBucketVersioning",
+          "s3:GetObjectAcl",
+          "s3:PutObjectAcl"
+        ]
+        Resource = [
+          aws_s3_bucket.target_storage.arn,
+          "${aws_s3_bucket.target_storage.arn}/*"
+        ]
       },
       {
         Effect   = "Allow"
@@ -111,11 +107,6 @@ resource "aws_iam_role_policy" "lambda_strict_policy" {
         Effect   = "Allow"
         Action   = ["sqs:SendMessage"]
         Resource = aws_sqs_queue.janitor_dlq.arn
-      },
-      {
-        Effect   = "Allow"
-        Action   = ["kms:Decrypt", "kms:GenerateDataKey*"]
-        Resource = aws_kms_key.pipeline_key.arn
       }
     ]
   })
@@ -123,14 +114,13 @@ resource "aws_iam_role_policy" "lambda_strict_policy" {
 
 resource "aws_lambda_function" "janitor_lambda" {
   filename         = data.archive_file.lambda_zip.output_path
-  function_name    = "cloudops-environment-janitor"
+  function_name    = "cloudops-environment-janitor-${var.environment}"
   role             = aws_iam_role.lambda_role.arn
   handler          = "janitor.lambda_handler"
   runtime          = "python3.9"
+  timeout          = 10
   source_code_hash = data.archive_file.lambda_zip.output_base64sha256
-  publish          = true
 
-  # Attach the Dead Letter Queue to intercept failure events
   dead_letter_config {
     target_arn = aws_sqs_queue.janitor_dlq.arn
   }
@@ -138,16 +128,10 @@ resource "aws_lambda_function" "janitor_lambda" {
   environment {
     variables = {
       SNS_TOPIC_ARN = aws_sns_topic.ops_alerts.arn
-      LEDGER_TABLE  = "cloudops-remediation-history"
+      LEDGER_TABLE  = var.ledger_table_name
+      TARGET_BUCKET = "${var.raw_data_bucket_name}-${var.environment}"
     }
   }
-}
-
-resource "aws_lambda_alias" "canary_alias" {
-  name             = "live"
-  description      = "Production traffic router"
-  function_name    = aws_lambda_function.janitor_lambda.function_name
-  function_version = "1"
 }
 
 resource "aws_lambda_permission" "allow_s3_to_call_janitor" {
@@ -156,13 +140,12 @@ resource "aws_lambda_permission" "allow_s3_to_call_janitor" {
   function_name = aws_lambda_function.janitor_lambda.function_name
   principal     = "s3.amazonaws.com"
   source_arn    = aws_s3_bucket.target_storage.arn
-  qualifier     = aws_lambda_alias.canary_alias.name
 }
 
 resource "aws_s3_bucket_notification" "bucket_notification" {
   bucket = aws_s3_bucket.target_storage.id
   lambda_function {
-    lambda_function_arn = aws_lambda_alias.canary_alias.arn
+    lambda_function_arn = aws_lambda_function.janitor_lambda.arn
     events              = ["s3:ObjectCreated:*"]
   }
   depends_on = [aws_lambda_permission.allow_s3_to_call_janitor]
